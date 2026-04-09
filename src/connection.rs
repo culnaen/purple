@@ -9,6 +9,11 @@ pub struct ConnectResult {
     pub stderr_output: String,
 }
 
+/// Returns true if the current process is running inside a tmux session.
+pub fn is_in_tmux() -> bool {
+    cfg!(unix) && std::env::var("TMUX").is_ok()
+}
+
 /// RAII guard that restores the signal mask when dropped.
 /// Ensures SIGINT/SIGTSTP are unmasked even on early return or error.
 #[cfg(unix)]
@@ -75,6 +80,37 @@ pub fn connect(
     bw_session: Option<&str>,
     has_active_tunnel: bool,
 ) -> Result<ConnectResult> {
+    #[cfg(unix)]
+    if is_in_tmux() && askpass.is_none() && bw_session.is_none() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut args: Vec<std::ffi::OsString> = vec![
+            "new-window".into(),
+            "-n".into(),
+            alias.into(),
+            "--".into(),
+            "ssh".into(),
+            "-F".into(),
+            config_path.into(),
+        ];
+        if has_active_tunnel {
+            args.extend(["-o".into(), "ClearAllForwardings=yes".into()]);
+        }
+        args.push(alias.into());
+        match Command::new("tmux").args(&args).status() {
+            Ok(s) if s.success() => {
+                return Ok(ConnectResult {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stderr_output: String::new(),
+                });
+            }
+            Ok(s) => anyhow::bail!("tmux new-window exited with {}", s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                anyhow::bail!("tmux not found in PATH");
+            }
+            Err(e) => anyhow::bail!("failed to spawn tmux: {}", e),
+        }
+    }
+
     let mut cmd = Command::new("ssh");
     cmd.arg("-F").arg(config_path);
 
